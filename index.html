@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="bg">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Beach Now — Време, UV и Море</title>
+  <meta name="theme-color" content="#00bcd4" />
+  <style>
+    :root { --pad: 14px; --radius: 14px; --font: system-ui, -apple-system, Segoe UI, Roboto, Arial; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: var(--font); background:linear-gradient(180deg,#e0f7fa, #ffffff); color:#002b36; }
+    header { padding: calc(var(--pad) * 1.2); text-align:center; }
+    h1 { margin:0 0 4px; font-size: 1.35rem; }
+    .wrap { margin: 0 auto; max-width: 680px; padding: var(--pad); }
+    .card { background:#fff; border-radius: var(--radius); padding: var(--pad); box-shadow: 0 8px 30px rgba(0,0,0,.06); margin-bottom: var(--pad); }
+    .grid { display:grid; grid-template-columns: 1fr 1fr; gap: var(--pad); }
+    .kpi { display:flex; flex-direction:column; align-items:flex-start; justify-content:center; padding:12px; border:1px solid #eef2f4; border-radius:12px; }
+    .label { font-size:.85rem; opacity:.7; }
+    .value { font-size:1.6rem; font-weight:700; margin-top:6px; }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    button { appearance:none; border:none; border-radius:12px; padding:10px 14px; background:#00bcd4; color:#fff; font-weight:600; }
+    button.secondary { background:#e0f2f1; color:#006064; }
+    .tips li { margin-bottom:6px; }
+    footer { text-align:center; opacity:.6; font-size:.85rem; padding: 10px 0 22px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>🏖️ Beach Now</h1>
+    <div>Въздух, UV индекс и температура на морето — в реално време</div>
+  </header>
+
+  <div class="wrap">
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div class="row">
+          <button id="btn-refresh">🔄 Обнови</button>
+          <button id="btn-notify" class="secondary">🔔 UV известие</button>
+        </div>
+        <small id="last-updated">—</small>
+      </div>
+    </div>
+
+    <div class="card grid">
+      <div class="kpi">
+        <div class="label">Темп. въздух</div>
+        <div class="value" id="air">—</div>
+      </div>
+      <div class="kpi">
+        <div class="label">UV индекс (часов)</div>
+        <div class="value" id="uv">—</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Вятър</div>
+        <div class="value" id="wind">—</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Темп. море</div>
+        <div class="value" id="sea">—</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0">Съвети за плажа</h3>
+      <ul class="tips" id="tips"></ul>
+    </div>
+  </div>
+
+  <footer>Данни: Open-Meteo Forecast & Marine • Работи без API ключ</footer>
+
+  <script>
+    const els = {
+      air: document.getElementById('air'),
+      uv: document.getElementById('uv'),
+      wind: document.getElementById('wind'),
+      sea: document.getElementById('sea'),
+      tips: document.getElementById('tips'),
+      last: document.getElementById('last-updated'),
+      btnRefresh: document.getElementById('btn-refresh'),
+      btnNotify: document.getElementById('btn-notify'),
+    };
+
+    let uvNotifyEnabled = false;
+    let lastCoords = null;
+
+    function fmt(n, unit='') { return (n==null || isNaN(n)) ? '—' : `${Math.round(n*10)/10}${unit}`; }
+    function humanTime(d=new Date()){ return d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}); }
+
+    function buildTips(uv) {
+      const tips = [];
+      if (uv == null) return ["Изчакай данните да се заредят…"];
+      if (uv < 3) tips.push("Нисък UV: очила и лека шапка са достатъчни.");
+      if (uv >= 3 && uv < 6) tips.push("Среден UV: SPF 30+, нанасяй на всеки 2 часа.");
+      if (uv >= 6 && uv < 8) tips.push("Висок UV: търси сянка 11–16 ч., SPF 50+.");
+      if (uv >= 8) tips.push("Много висок UV: стой на сянка, дълги дрехи, SPF 50+ на 2ч.");
+      tips.push("Пий вода на всеки 20–30 мин.");
+      tips.push("Слагай слънцезащита 15–20 мин преди излагане.");
+      return tips;
+    }
+
+    async function getJSON(url) {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    }
+
+    async function fetchData(lat, lon) {
+      // Weather + UV (hourly UV)
+      const weatherUrl = new URL("https://api.open-meteo.com/v1/forecast");
+      weatherUrl.search = new URLSearchParams({
+        latitude: lat, longitude: lon,
+        current_weather: "true",
+        hourly: "uv_index",
+        timezone: "auto"
+      }).toString();
+
+      // Marine: sea surface temperature (hourly)
+      const marineUrl = new URL("https://marine-api.open-meteo.com/v1/marine");
+      marineUrl.search = new URLSearchParams({
+        latitude: lat, longitude: lon,
+        hourly: "sea_surface_temperature",
+        timezone: "auto"
+      }).toString();
+
+      const [weather, marine] = await Promise.all([
+        getJSON(weatherUrl), getJSON(marineUrl)
+      ]);
+
+      // Air temp & wind
+      const airTemp = weather?.current_weather?.temperature ?? null;
+      const wind = weather?.current_weather?.windspeed ?? null;
+
+      // UV: вземи най-близкия час до текущия
+      let uv = null;
+      try {
+        const times = weather?.hourly?.time;
+        const uvs = weather?.hourly?.uv_index;
+        if (times && uvs && times.length === uvs.length) {
+          const now = new Date();
+          let bestIdx = 0, bestDiff = Infinity;
+          for (let i=0;i<times.length;i++) {
+            const t = new Date(times[i]);
+            const diff = Math.abs(now - t);
+            if (diff < bestDiff) { bestDiff = diff; bestIdx = i; }
+          }
+          uv = uvs[bestIdx];
+        }
+      } catch(e){ /* ignore */ }
+
+      // Sea temp: вземи последната стойност (най-близка до сега)
+      let sea = null;
+      try {
+        const sst = marine?.hourly?.sea_surface_temperature;
+        if (Array.isArray(sst) && sst.length) {
+          // намери последната не-null
+          for (let i = sst.length - 1; i >= 0; i--) {
+            if (sst[i] != null) { sea = sst[i]; break; }
+          }
+        }
+      } catch(e){ /* ignore */ }
+
+      return { airTemp, wind, uv, sea };
+    }
+
+    function render({airTemp, wind, uv, sea}) {
+      els.air.textContent = fmt(airTemp, "°C");
+      els.wind.textContent = fmt(wind, " m/s");
+      els.uv.textContent = fmt(uv);
+      els.sea.textContent = sea==null ? "—" : fmt(sea, "°C");
+      els.last.textContent = "Обновено: " + humanTime();
+
+      const tips = buildTips(uv);
+      els.tips.innerHTML = tips.map(t => `<li>${t}</li>`).join("");
+    }
+
+    async function refresh() {
+      try {
+        if (!lastCoords) lastCoords = await getCoords();
+        const { latitude, longitude } = lastCoords;
+        const data = await fetchData(latitude, longitude);
+        render(data);
+        maybeNotifyUV(data.uv);
+      } catch (e) {
+        console.error(e);
+        els.tips.innerHTML = `<li>Грешка при зареждане на данните. Провери интернет/локация.</li>`;
+      }
+    }
+
+    function getCoords() {
+      return new Promise((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(
+          pos => resolve(pos.coords),
+          err => reject(err),
+          { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+        );
+      });
+    }
+
+    async function requestNotifyPermission() {
+      if (!("Notification" in window)) return false;
+      if (Notification.permission === "granted") return true;
+      if (Notification.permission !== "denied") {
+        const p = await Notification.requestPermission();
+        return p === "granted";
+      }
+      return false;
+    }
+
+    async function toggleUVNotify() {
+      const ok = await requestNotifyPermission();
+      if (!ok) { alert("Разреши нотификациите, за да получаваш UV предупреждения."); return; }
+      uvNotifyEnabled = !uvNotifyEnabled;
+      els.btnNotify.textContent = uvNotifyEnabled ? "🔕 Изкл. UV известие" : "🔔 UV известие";
+      if (uvNotifyEnabled) {
+        // фонова проверка на всеки 15 мин (докато страницата е отворена)
+        if (!window.__uvInterval) {
+          window.__uvInterval = setInterval(refresh, 15 * 60 * 1000);
+        }
+        refresh();
+      } else {
+        clearInterval(window.__uvInterval);
+        window.__uvInterval = null;
+      }
+    }
+
+    function maybeNotifyUV(uv) {
+      if (!uvNotifyEnabled || uv == null || !("Notification" in window)) return;
+      if (uv >= 6) {
+        new Notification("UV висок: " + uv, {
+          body: "SPF 50+, сянка 11–16 ч., нанасяй на 2 часа.",
+        });
+      }
+    }
+
+    // UI events
+    els.btnRefresh.addEventListener("click", refresh);
+    els.btnNotify.addEventListener("click", toggleUVNotify);
+
+    // Авто-зареждане
+    refresh();
+  </script>
+</body>
+</html>
